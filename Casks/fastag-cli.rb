@@ -25,6 +25,23 @@ cask "fastag-cli" do
   # would make $0 = $(brew --prefix)/bin/FASTag and break every lookup.
   command_wrapper "FASTag", executable: "#{staged_path}/FASTag/FASTag"
 
+  # Thermo .raw input on a quarantined install (FASTag 1.17.0 and earlier).
+  # macOS takes the bundled runtime's folder dotnet/shared/Microsoft.NETCore.App
+  # for an app bundle (".App"), refuses the quarantined dylibs in it ("library
+  # load disallowed by system policy") and offers to trash the folder. Releases
+  # after 1.17.0 ship the framework in dotnet/netcore-app behind a symlink of
+  # the old name; this gives an older image the same layout. Quarantine stays:
+  # Gatekeeper still checks every dylib's notarization. A no-op on a bundle
+  # that has the layout already.
+  postflight_steps do
+    unless_path_exists "FASTag/dotnet/netcore-app" do
+      if_path_exists "FASTag/dotnet/shared/Microsoft.NETCore.App" do
+        move "FASTag/dotnet/shared/Microsoft.NETCore.App", "FASTag/dotnet/netcore-app"
+        symlink "../netcore-app", "FASTag/dotnet/shared/Microsoft.NETCore.App", source_base: :relative
+      end
+    end
+  end
+
   # From 1.15.2 the images carry Thermo's RawFileReader (Thermo .raw input).
   # Its licence (section 3.3) asks that end users agree not to redistribute
   # it; Homebrew mounts the image unattended past its licence prompt, so the
