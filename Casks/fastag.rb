@@ -1,6 +1,6 @@
 cask "fastag" do
-  version "1.20.0"
-  sha256 "999bb79fcc65aff18e923e6f0f41db7a0e7a75236f944b187ad2a1b32e6485a3"
+  version "1.20.1"
+  sha256 "4e511380b17fde06a24c40a144d470e473369a36c46e9491d30e45e7d9e15adf"
 
   url "https://github.com/okohlbacher/FASTag/releases/download/v#{version}/FASTag-#{version}-gui-macos-arm64.dmg"
   name "FASTag"
