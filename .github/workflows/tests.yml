@@ -83,7 +83,11 @@ jobs:
           mz="$(brew --caskroom)/fastag-cli/$version/FASTag/share-OpenMS/examples/ID/Ecoli_MS2_small.mzML"
           test -s "$mz"
           cd "$RUNNER_TEMP"
-          FASTag -in "$mz" -out smoke.tsv -species -species_out smoke.species.tsv \
+          # 1.21 removed -species: the -species_out path switches the report on
+          # (exit 6 on -species). Up to 1.20 the path alone wrote nothing.
+          species=(-species_out smoke.species.tsv)
+          case "$version" in 1.1[0-9].*|1.20.*) species=(-species "${species[@]}") ;; esac
+          FASTag -in "$mz" -out smoke.tsv "${species[@]}" \
             -tag_length 7 -extension 2 -fragment_tolerance 0.3 -fragment_tolerance_unit Da
           [ "$(wc -l < smoke.species.tsv)" -ge 2 ] || { echo "::error::species smoke wrote an empty report"; exit 1; }
           head -3 smoke.species.tsv
