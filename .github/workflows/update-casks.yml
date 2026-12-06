@@ -264,7 +264,11 @@ jobs:
           mz="$(brew --caskroom)/fastag-cli/$VERSION/FASTag/share-OpenMS/examples/ID/Ecoli_MS2_small.mzML"
           test -s "$mz"
           cd "$RUNNER_TEMP"
-          FASTag -in "$mz" -out smoke.tsv -species -species_out smoke.species.tsv \
+          # 1.21 removed -species: the -species_out path switches the report on
+          # (exit 6 on -species). Up to 1.20 the path alone wrote nothing.
+          species=(-species_out smoke.species.tsv)
+          case "$VERSION" in 1.1[0-9].*|1.20.*) species=(-species "${species[@]}") ;; esac
+          FASTag -in "$mz" -out smoke.tsv "${species[@]}" \
             -tag_length 7 -extension 2 -fragment_tolerance 0.3 -fragment_tolerance_unit Da
           [ "$(wc -l < smoke.species.tsv)" -ge 2 ] || { echo "::error::species smoke wrote an empty report"; exit 1; }
           head -3 smoke.species.tsv
@@ -280,7 +284,7 @@ jobs:
           [ "$(defaults read /Applications/FASTag.app/Contents/Info.plist CFBundleShortVersionString)" = "$VERSION" ]
           # The app's own bundled command-line tool has to run too.
           /Applications/FASTag.app/Contents/Resources/resources/fastag/bin/FASTag --help 2>&1 | grep -F "Version: $VERSION"
-          # And the species detection index it ships (-species in the app):
+          # And the species detection index it ships (the app's Species report):
           # packed (tax_k7.ftz) since 1.16.5, tax_k7.taxdb before.
           t=/Applications/FASTag.app/Contents/Resources/resources/fastag/share/FASTag/taxonomy
           test -s "$t/tax_k7.ftz" || test -s "$t/tax_k7.taxdb" \
