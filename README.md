@@ -26,11 +26,12 @@ brew install --cask fastag fastag-cli
 | `fastag` | `FASTag.app` (Developer ID signed, notarized, stapled) | `FASTag-<version>-gui-macos-<arch>.dmg`, `<arch>` = `arm64` or `x64` (`FASTag-gui-macos-arm64.dmg` up to 1.14.0) |
 | `fastag-cli` | the `FASTag` command; the whole `FASTag/` folder stays in the Caskroom and a wrapper in `$(brew --prefix)/bin` runs it in place | `FASTag-<version>-macos-<arch>.dmg` (`FASTag-macos-arm64.dmg` up to 1.14.0) |
 
-Homebrew picks the image for the Mac's architecture. The casks become
-arch-dependent (`arch arm: "arm64", intel: "x64"`, one sha256 per
-architecture) at the first release that carries the Intel images:
-`update-casks.yml` rewrites them once with `.github/scripts/arch-cask.sh`
-before the bump.
+Homebrew picks the image for the Mac's architecture. Since 1.16.1 both casks
+are Apple silicon only. `.github/scripts/arch-cask.sh` turns a cask into an
+arch-dependent one (`arch arm: "arm64", intel: "x64"`, one sha256 per
+architecture); it is not wired into the update workflow any more, whose
+update job rewrites a single version and sha256 and stops on an
+arch-dependent cask.
 
 Both casks download the exact disk images published on each
 [FASTag release](https://github.com/okohlbacher/FASTag/releases) and verify
@@ -59,19 +60,36 @@ CI with a specific tag:
 gh workflow run update-casks.yml -R okohlbacher/homebrew-fastag -f tag=v1.4.3
 ```
 
-Each run refuses drafts, pre-releases and partial releases (both macOS
-images must be attached), refuses to move a cask backwards, rewrites both
-casks with `brew bump-cask-pr --write-only` (or, when a cask is already at
-that version, verifies its image against the recorded digests),
-runs `brew audit --cask --strict --online` and `brew style`, checks the
-declared minimum macOS against the Mach-Os inside the
-images (`.github/scripts/check-macos-floor.sh`), installs both casks on the
-runner (`FASTag --help` has to report the new version, the species smoke
-test has to produce a report, `spctl` has to accept the app), re-checks that
-the release's assets did not change meanwhile, and only then commits. A run
-that finds nothing to change commits nothing.
+Each run refuses drafts, pre-releases and partial releases (every image the
+casks name must be attached) and refuses to move a cask backwards. It has two
+jobs:
 
-`.github/workflows/tests.yml` runs the same checks on every push and pull
+1. `update` (ubuntu-latest, assigned in seconds) downloads each cask's image,
+   takes its sha256 and checks it against the digest GitHub records for the
+   asset, rewrites only the `version` and `sha256` lines of both casks (and
+   checks that nothing else changed), re-checks that the release's assets did
+   not change meanwhile, and commits to main. A cask already at that version
+   is verified against the image instead; a run that finds nothing to change
+   commits nothing. The tap names a new release a minute or two after the
+   dispatch.
+2. `macos-check` (macos-15, after the commit) runs
+   `brew audit --cask --strict --online` and `brew style`, checks the
+   declared minimum macOS against the Mach-Os inside the images
+   (`.github/scripts/check-macos-floor.sh`) and installs both casks
+   (`FASTag --help` has to report the new version, the species smoke test has
+   to produce a report, `spctl` has to accept the app). It does not hold the
+   tap back: when it fails, times out or is cancelled, job `report` opens (or
+   comments on) the issue "cask check failed for X.Y.Z" here and mentions the
+   owner.
+
+`-f dry_run=true` (from any branch) runs `update` without pushing and shows
+the diff it would commit in the run summary:
+
+```sh
+gh workflow run update-casks.yml -R okohlbacher/homebrew-fastag --ref <branch> -f tag=v1.4.3 -f dry_run=true
+```
+
+`.github/workflows/tests.yml` runs the macOS checks on every push and pull
 request, for hand-made edits.
 
 Two limits worth knowing:

@@ -1,9 +1,11 @@
 name: tests
 
 # Audit, style, the macOS floor check and a real install of both casks.
-# This is what protects a hand-made edit; commits made by update-casks.yml
-# were already put through exactly these checks before they were pushed (and
-# a GITHUB_TOKEN push does not trigger this workflow anyway).
+# This is what protects a hand-made edit. Commits made by update-casks.yml
+# do not trigger it (a GITHUB_TOKEN push starts no workflow); that workflow's
+# own macos-check job runs these same checks right after its push and opens
+# an issue when they fail. Nothing here gates update-casks.yml: main has no
+# required checks.
 
 on:
   push:

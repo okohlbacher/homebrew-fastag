@@ -1,7 +1,25 @@
 name: update casks
 
-# Publishes a FASTag release to this tap: rewrites version + sha256 of
-# each cask from the release's disk images, audits, installs, commits.
+# Publishes a FASTag release to this tap, in two jobs:
+#
+#   update        (ubuntu-latest) resolves the release, takes each cask's
+#                 image sha256 (download + sha256sum, checked against the
+#                 digest GitHub records for the asset), rewrites ONLY the
+#                 `version` and `sha256` lines of Casks/fastag.rb and
+#                 Casks/fastag-cli.rb, and commits + pushes to main. A Linux
+#                 runner is assigned in seconds, so the tap names a release
+#                 within a minute or two of the dispatch (FASTag's
+#                 post-release.yml waits for exactly that commit).
+#   macos-check   (macos-15, after update) audit, style, the declared macOS
+#                 floors and a real install of both casks, at the commit update
+#                 pushed (or at main when nothing changed). NON-BLOCKING: the
+#                 commit is already on main. If it fails, times out or is
+#                 cancelled, job `report` opens (or comments on) the issue
+#                 "cask check failed for <version>" here.
+#
+# Until 1.21.4 everything ran in one macos-15 job, before the commit; on the
+# 1.21.4 release that job waited 15 min for a hosted macOS runner and was
+# cancelled (run 47893913071), which held the tap back with it.
 #
 # Two triggers, one implementation:
 #   schedule          -- no secrets needed; the latest release is read from the
@@ -10,11 +28,13 @@ name: update casks
 #                        60 days without a commit here -- see the README).
 #   workflow_dispatch -- fired by FASTag's own CI (job `homebrew-tap`, which
 #                        needs the optional HOMEBREW_TAP_TOKEN secret over
-#                        there), or by hand, with a specific tag.
+#                        there), or by hand, with a specific tag. `dry_run`
+#                        (any branch) computes the change and prints the diff
+#                        it would commit; it pushes nothing and skips the
+#                        macOS check. A real run only from main.
 #
 # A push made with GITHUB_TOKEN does not trigger tests.yml (GitHub's
-# recursion guard), so every check tests.yml would run is run HERE, before
-# the commit exists.
+# recursion guard); macos-check is that check for the bot's commits.
 
 on:
   workflow_dispatch:
@@ -24,21 +44,17 @@ on:
         type: string
         required: false
         default: ''
+      dry_run:
+        description: 'Show the diff only: push nothing, skip the macOS check'
+        type: boolean
+        required: false
+        default: false
   schedule:
     # Off the hour and off the half-hour: GitHub delays or drops jobs
     # scheduled at peak minutes.
     - cron: '23 */6 * * *'
 
 permissions: {}
-
-# Serialise, never cancel: a run in its install test must not be killed, and
-# two runs must not race each other's push. GitHub keeps ONE pending run per
-# group and replaces it when a third arrives; that is fine here because every
-# run re-resolves the release it should publish (a later dispatch is for a
-# newer tag, a schedule run reads "latest").
-concurrency:
-  group: update-casks
-  cancel-in-progress: false
 
 defaults:
   run:
@@ -47,46 +63,34 @@ defaults:
 env:
   UPSTREAM: okohlbacher/FASTag
   TAP: okohlbacher/fastag
-  # The image of each cask, by variant. From the release after 1.14.0 the
-  # file names carry the version (FASTag-<version>-<variant>); up to 1.14.0
-  # they did not (FASTag-<variant>). The resolve step picks whichever the
-  # release has and exports the names as ASSETS.
-  VARIANTS: gui-macos-arm64.dmg macos-arm64.dmg
-  # Intel images again after 1.14.0 (none from 1.8.0 to 1.14.x). Optional:
-  # a release without them keeps the casks Apple-silicon only; the first
-  # release WITH them turns both casks into arch-dependent ones
-  # (.github/scripts/arch-cask.sh), and from then on they are required.
-  # FASTag dropped its Intel images after 1.16.1; the casks are Apple silicon only.
-  X64_VARIANTS: ""
-  GH_TOKEN: ${{ github.token }}
-  HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
-  HOMEBREW_NO_AUTO_UPDATE: 1
-  HOMEBREW_NO_INSTALL_CLEANUP: 1
-  HOMEBREW_NO_ENV_HINTS: 1
+  CASKS: fastag fastag-cli
 
 jobs:
   update:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
+    # Serialise, never cancel: two runs must not race each other's push.
+    # GitHub keeps ONE pending job per group and replaces it when a third
+    # arrives; that is fine because every run re-resolves the release it
+    # should publish (a later dispatch is for a newer tag, a schedule run reads
+    # "latest"). Dry runs have their own group, so they never displace a real
+    # one. Only this job is serialised: a slow macOS check never holds back
+    # the next release's update.
+    concurrency:
+      group: update-casks${{ inputs.dry_run && '-dry-run' || '' }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+    outputs:
+      proceed: ${{ steps.release.outputs.proceed }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.push.outputs.sha }}
+      pushed: ${{ steps.push.outputs.pushed }}
     steps:
       - uses: actions/checkout@v7
-
-      # Make the checkout BE the tap rather than cloning it a second time:
-      # `brew bump-cask-pr` edits the file inside the tap, and the commit at
-      # the end has to come from the same tree (with the credentials
-      # actions/checkout left behind). A symlink into Library/Taps is what
-      # Homebrew's own developers do. Trusting the tap is required since
-      # Homebrew 6 before any of its casks can be loaded.
-      - name: Register the checkout as the tap
-        run: |
-          taps="$(brew --repository)/Library/Taps/okohlbacher"
-          mkdir -p "$taps"
-          ln -s "$GITHUB_WORKSPACE" "$taps/homebrew-fastag"
-          brew trust "$TAP"
-          brew tap-info "$TAP"
-          brew --version
-          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Resolve the release to publish
         id: release
@@ -94,6 +98,11 @@ jobs:
           TAG_INPUT: ${{ inputs.tag }}
           EVENT: ${{ github.event_name }}
         run: |
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::a real run publishes main and only runs from main (this is $GITHUB_REF); use dry_run elsewhere"; exit 1
+          fi
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
           if [ -n "$TAG_INPUT" ]; then
             [[ "$TAG_INPUT" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
               echo "::error::tag must look like vX.Y.Z, got '$TAG_INPUT'"; exit 1; }
@@ -107,39 +116,53 @@ jobs:
           if [ "$(jq -r .draft <<<"$release")" = true ] || [ "$(jq -r .prerelease <<<"$release")" = true ]; then
             echo "::error::$tag is a draft or pre-release; not publishing it to the tap"; exit 1
           fi
+          version=${tag#v}
+          printf '%s\n' "$release" > "$RUNNER_TEMP/release.json"
+
+          # Each cask names its image in its url stanza; that, with #{version}
+          # filled in, is the asset to hash. Only the simple shape is handled
+          # here: one version line, one sha256 line, a url on this repository's
+          # release downloads. An arch-dependent cask (`arch arm:`, one sha256
+          # per architecture; .github/scripts/arch-cask.sh) needs this job
+          # extended first, and stops it instead of being half-edited.
+          ASSETS=""
+          current=""
+          for cask in $CASKS; do
+            f="Casks/$cask.rb"
+            if grep -q '^  arch ' "$f"; then
+              echo "::error::$f is arch-dependent; the update job only rewrites a single version + sha256"; exit 1
+            fi
+            [ "$(grep -c '^  version "[0-9][0-9.]*"$' "$f")" = 1 ] \
+              && [ "$(grep -c '^  sha256 "[0-9a-f]\{64\}"$' "$f")" = 1 ] \
+              && [ "$(grep -c '^  url "' "$f")" = 1 ] || {
+              echo "::error::$f does not have exactly one version, one sha256 and one url line"; exit 1; }
+            cv=$(sed -n 's/^  version "\(.*\)"$/\1/p' "$f")
+            if [ -z "$current" ]; then current=$cv
+            elif [ "$cv" != "$current" ]; then
+              echo "::error::the casks disagree on the version ($current vs $cv in $f); a person decides"; exit 1
+            fi
+            url=$(sed -n 's/^  url "\(.*\)"$/\1/p' "$f")
+            prefix="https://github.com/$UPSTREAM/releases/download/v#{version}/"
+            [[ "$url" == "$prefix"* ]] || {
+              echo "::error::$f: url '$url' is not under $prefix"; exit 1; }
+            name=${url#"$prefix"}
+            name=${name//'#{version}'/$version}
+            [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || {
+              echo "::error::$f: image name '$name' is not a plain file name"; exit 1; }
+            ASSETS="$ASSETS $cask=$name"
+          done
+          ASSETS=${ASSETS# }
 
           # Completeness: every image the casks reference must be attached.
           # The release is created by whichever build leg finishes first, so
           # for an hour or so it exists with assets missing. A scheduled run
           # that lands in that window is a no-op and tries again next time;
           # a dispatch asked for THIS tag and fails loudly instead.
-          #
-          # Each variant's image is FASTag-<version>-<variant> (releases after
-          # 1.14.0) or FASTag-<variant> (up to 1.14.0). A release missing both
-          # is reported under the versioned name.
-          have=$(jq -r '.assets[] | select(.state == "uploaded") | .name' <<<"$release")
-          v=${tag#v}
+          have=$(jq -r '.assets[] | select(.state == "uploaded") | .name' "$RUNNER_TEMP/release.json")
           missing=""
-          ASSETS=""
-          for variant in $VARIANTS; do
-            if grep -qx "FASTag-$v-$variant" <<<"$have"; then
-              ASSETS="$ASSETS FASTag-$v-$variant"
-            elif grep -qx "FASTag-$variant" <<<"$have"; then
-              ASSETS="$ASSETS FASTag-$variant"
-            else
-              missing="$missing FASTag-$v-$variant"
-            fi
+          for pair in $ASSETS; do
+            grep -qxF "${pair#*=}" <<<"$have" || missing="$missing ${pair#*=}"
           done
-          # Intel images: required once a cask serves Intel, optional before.
-          intel_casks=$(grep -l '^  arch arm:' Casks/*.rb || true)
-          for variant in $X64_VARIANTS; do
-            if grep -qx "FASTag-$v-$variant" <<<"$have"; then
-              ASSETS="$ASSETS FASTag-$v-$variant"
-            elif [ -n "$intel_casks" ]; then
-              missing="$missing FASTag-$v-$variant"
-            fi
-          done
-          ASSETS=${ASSETS# }
           echo "ASSETS=$ASSETS" >> "$GITHUB_ENV"
           echo "images: $ASSETS"
           if [ -n "$missing" ]; then
@@ -151,18 +174,17 @@ jobs:
             echo "::error::release $tag is missing:$missing"; exit 1
           fi
 
-          # Snapshot of the two assets, re-checked before anything is
-          # pushed: the upload steps use --clobber, so a re-run of the tag
-          # build can replace an image between our download and our commit.
-          jq -r --arg names "$ASSETS" '
+          # Snapshot of the assets, re-checked before anything is pushed: the
+          # upload steps use --clobber, so a re-run of the tag build can
+          # replace an image between our download and our commit.
+          names=$(for pair in $ASSETS; do printf '%s ' "${pair#*=}"; done)
+          jq -r --arg names "$names" '
             ($names | split(" ")) as $want
             | .assets[] | select(.name as $n | $want | index($n))
-            | "\(.name) \(.id) \(.size) \(.updated_at) \(.state)"' <<<"$release" \
+            | "\(.name) \(.id) \(.size) \(.updated_at) \(.state) \(.digest)"' "$RUNNER_TEMP/release.json" \
             | sort > "$RUNNER_TEMP/assets.before"
           cat "$RUNNER_TEMP/assets.before"
 
-          version=${tag#v}
-          current=$(brew info --cask --json=v2 "$TAP/fastag-cli" | jq -r '.casks[0].version')
           newest=$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)
           if [ "$newest" != "$version" ]; then
             echo "::error::tap is at $current, refusing to move it back to $version (a demoted or deleted release needs a human)"; exit 1
@@ -175,67 +197,179 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "publishing $tag (tap currently at $current)"
 
-      - name: Rewrite version and sha256 of both casks
+      - name: Hash the images and rewrite version + sha256
         if: steps.release.outputs.proceed == 'true'
         env:
+          TAG: ${{ steps.release.outputs.tag }}
           VERSION: ${{ steps.release.outputs.version }}
         run: |
-          # Homebrew's own bump tool: downloads the image of each cask (one
-          # per architecture once a cask serves Intel), computes the digests
-          # and rewrites the stanzas in place.
-          # Audit and style run once for both casks in the next step.
+          # The sha256 is computed here from the downloaded bytes and must equal
+          # the digest GitHub records for the asset (when it records one).
           #
-          # It refuses a no-op ("Unable to update cask"), so a cask already
-          # at this version is VERIFIED instead: `brew fetch --arch arm`
-          # downloads the image and checks it against the recorded
-          # digests. A mismatch means the assets were replaced under the same
-          # tag (a re-run of the tag build uploads with --clobber). That is
-          # not repaired here on purpose: `brew upgrade` compares versions,
-          # not digests, so users who already installed would keep the old
-          # bytes anyway -- changed bytes need a new release, and this run
-          # stays red until one exists.
-          for cask in fastag fastag-cli; do
-            current=$(brew info --cask --json=v2 "$TAP/$cask" | jq -r '.casks[0].version')
-            if [ "$current" = "$VERSION" ]; then
-              if .github/scripts/fetch-all-arches.sh "$TAP/$cask"; then
-                echo "$cask: already at $VERSION and its image matches its digest"
+          # A cask already at this version is VERIFIED instead of rewritten: a
+          # mismatch means the assets were replaced under the same tag (a
+          # re-run of the tag build uploads with --clobber). That is not
+          # repaired here on purpose: `brew upgrade` compares versions, not
+          # digests, so users who already installed would keep the old bytes
+          # anyway -- changed bytes need a new release, and this run stays red
+          # until one exists.
+          dl="$RUNNER_TEMP/images"; mkdir -p "$dl"
+          for pair in $ASSETS; do
+            cask=${pair%%=*}; name=${pair#*=}; f="Casks/$cask.rb"
+            gh release download "$TAG" -R "$UPSTREAM" -p "$name" -D "$dl" --clobber
+            sum=$(sha256sum "$dl/$name" | cut -d' ' -f1)
+            [[ "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no sha256 for $name"; exit 1; }
+            digest=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' "$RUNNER_TEMP/release.json")
+            if [ -n "$digest" ]; then
+              [ "$digest" = "sha256:$sum" ] || {
+                echo "::error::$name: downloaded bytes hash to $sum but GitHub records $digest"; exit 1; }
+            else
+              echo "::notice::$name: GitHub records no digest; using the downloaded bytes' sha256"
+            fi
+            rm -f "$dl/$name"
+
+            cv=$(sed -n 's/^  version "\(.*\)"$/\1/p' "$f")
+            cs=$(sed -n 's/^  sha256 "\(.*\)"$/\1/p' "$f")
+            if [ "$cv" = "$VERSION" ]; then
+              if [ "$cs" = "$sum" ]; then
+                echo "$cask: already at $VERSION and its image matches its sha256"
               else
-                echo "::error::$cask is at $VERSION but the release's images no longer match its digests: the assets were replaced under the same tag. Cut a new release."
+                echo "::error::$cask is at $VERSION with sha256 $cs but the release's $name now hashes to $sum: the assets were replaced under the same tag. Cut a new release."
                 exit 1
               fi
               continue
             fi
-            # Versioned image names (releases after 1.14.0): the first such
-            # release moves the cask's url template from
-            # .../FASTag-<variant> to .../FASTag-#{version}-<variant> before
-            # the bump downloads it. Idempotent; a release with the old names
-            # leaves the url as it is, so the 1.14.0 casks keep working.
-            case "$cask" in fastag) variant=gui-macos-arm64.dmg ;; *) variant=macos-arm64.dmg ;; esac
-            if tr ' ' '\n' <<<"$ASSETS" | grep -qx "FASTag-$VERSION-$variant"; then
-              sed -i '' "s|/FASTag-$variant\"|/FASTag-#{version}-$variant\"|" "Casks/$cask.rb"
-              # An arch-dependent cask (1.15.0 on) names the image by #{arch}.
-              a='#{arch}'; avariant=${variant//arm64/$a}
-              grep -qF "/FASTag-#{version}-$variant\"" "Casks/$cask.rb" \
-                || grep -qF "/FASTag-#{version}-$avariant\"" "Casks/$cask.rb" || {
-                echo "::error::Casks/$cask.rb has no url .../FASTag-#{version}-$variant after the rewrite"; exit 1; }
-            fi
-            # Intel images on the release: serve them (arch-dependent url
-            # and sha256). Once per cask; the bump below fills both digests.
-            case "$cask" in fastag) xvariant=gui-macos-x64.dmg ;; *) xvariant=macos-x64.dmg ;; esac
-            if tr ' ' '\n' <<<"$ASSETS" | grep -qx "FASTag-$VERSION-$xvariant"; then
-              .github/scripts/arch-cask.sh "Casks/$cask.rb"
-            fi
-            brew bump-cask-pr --write-only --no-audit --no-style --version "$VERSION" "$TAP/$cask"
-            if grep -q '^  arch arm:' "Casks/$cask.rb" && grep -q '"0\{64\}"' "Casks/$cask.rb"; then
-              echo "::error::Casks/$cask.rb still carries the placeholder intel sha256 after the bump"; exit 1
-            fi
-            grep -q "version \"$VERSION\"" "Casks/$cask.rb" || {
-              echo "::error::Casks/$cask.rb does not carry version $VERSION after the bump"; exit 1; }
+            sed -i -e "s/^  version \"[0-9][0-9.]*\"\$/  version \"$VERSION\"/" \
+                   -e "s/^  sha256 \"[0-9a-f]\{64\}\"\$/  sha256 \"$sum\"/" "$f"
+            echo "$cask: $cv -> $VERSION, sha256 $sum"
           done
-          git --no-pager diff --stat
+
+      - name: Check the edit touches only version and sha256
+        if: steps.release.outputs.proceed == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          # Nothing outside Casks/*.rb, and in each changed cask exactly the
+          # version line and the sha256 line, replaced one for one (or the
+          # version line alone, should a release ship byte-identical images).
+          # Each git call on its own line, so a failing git fails the step
+          # instead of looking like an empty diff.
+          st=$(git status --porcelain)
+          other=$(grep -v '^ M Casks/[a-z-]*\.rb$' <<<"$st" || true)
+          [ -z "$other" ] || { echo "::error::unexpected changes:"; echo "$other"; exit 1; }
+          numstat=$(git diff --numstat)
+          while read -r add del file; do
+            [ -n "$add" ] || continue
+            case "$add $del" in "2 2"|"1 1") ;; *)
+              echo "::error::$file: $add lines added, $del removed; expected 2 and 2"; exit 1 ;; esac
+          done <<<"$numstat"
+          patch=$(git diff -U0)
+          bad=$(grep '^[-+]' <<<"$patch" | grep -v '^\(---\|+++\) ' \
+                | grep -Ev '^[-+]  (version "[0-9]+\.[0-9]+\.[0-9]+"|sha256 "[0-9a-f]{64}")$' || true)
+          [ -z "$bad" ] || { echo "::error::lines other than version/sha256 changed:"; echo "$bad"; exit 1; }
+          for f in $(git diff --name-only); do
+            grep -qx "  version \"$VERSION\"" "$f" || { echo "::error::$f does not carry version $VERSION"; exit 1; }
+          done
+          # Syntax only (no Homebrew here): the casks still parse as Ruby.
+          if command -v ruby > /dev/null; then
+            for f in Casks/*.rb; do ruby -c "$f" > /dev/null; done
+          fi
+          {
+            echo "### Cask change for ${VERSION}"
+            if git diff --quiet; then
+              echo "None: both casks already name $VERSION with the release's sha256."
+            else
+              echo '```diff'; git --no-pager diff; echo '```'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and push (only if something changed)
+        id: push
+        if: steps.release.outputs.proceed == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          if git diff --quiet; then
+            echo "casks already describe $TAG; nothing to commit"
+            { echo "sha=$base"; echo "pushed=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry run: would commit the diff above as 'fastag, fastag-cli: update to $VERSION' onto $base; nothing pushed"
+            { echo "sha=$base"; echo "pushed=false"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The assets we hashed must still be the assets on the release.
+          names=$(for pair in $ASSETS; do printf '%s ' "${pair#*=}"; done)
+          gh api "repos/$UPSTREAM/releases/tags/$TAG" \
+            | jq -r --arg names "$names" '
+                ($names | split(" ")) as $want
+                | .assets[] | select(.name as $n | $want | index($n))
+                | "\(.name) \(.id) \(.size) \(.updated_at) \(.state) \(.digest)"' \
+            | sort > "$RUNNER_TEMP/assets.after"
+          if ! diff "$RUNNER_TEMP/assets.before" "$RUNNER_TEMP/assets.after"; then
+            echo "::error::the release's assets changed while this run was hashing them; re-run"; exit 1
+          fi
+          # The edit was made on $base; publish only onto that.
+          git fetch origin main
+          if [ "$(git rev-parse origin/main)" != "$base" ]; then
+            echo "::error::main moved during this run (edited $base, now $(git rev-parse origin/main)); re-run"; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks
+          git commit -m "fastag, fastag-cli: update to $VERSION" \
+                     -m "Source: https://github.com/$UPSTREAM/releases/tag/$TAG"
+          git --no-pager log --oneline -1
+          sha=$(git rev-parse HEAD)
+          # The push last: nothing that can fail comes after it, so a run whose
+          # push GitHub accepted does not end red with macos-check skipped.
+          git push origin HEAD:main
+          { echo "sha=$sha"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
+
+  # The checks the casks used to pass BEFORE the commit, now right after it.
+  # Not a gate for the tap (the commit is on main already): a failure here is
+  # reported as an issue by job `report`. Runs on every real run that resolved
+  # a release (also when nothing changed, as before the split), never on a dry
+  # run. Due to move to the Studio runner later.
+  macos-check:
+    needs: update
+    if: needs.update.outputs.proceed == 'true' && !inputs.dry_run
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      VERSION: ${{ needs.update.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit update pushed (or main as update saw it), not whatever
+          # main is by the time a macOS runner is assigned.
+          ref: ${{ needs.update.outputs.sha }}
+          persist-credentials: false
+
+      # Make the checkout BE the tap rather than cloning it a second time. A
+      # symlink into Library/Taps is what Homebrew's own developers do.
+      # Trusting the tap is required since Homebrew 6 before any of its casks
+      # can be loaded.
+      - name: Register the checkout as the tap
+        run: |
+          taps="$(brew --repository)/Library/Taps/okohlbacher"
+          mkdir -p "$taps"
+          ln -s "$GITHUB_WORKSPACE" "$taps/homebrew-fastag"
+          brew trust "$TAP"
+          brew tap-info "$TAP"
+          brew --version
+          git --no-pager log --oneline -1
 
       - name: Audit, style, and the declared macOS floors
-        if: steps.release.outputs.proceed == 'true'
         run: |
           # --except=min_os: the app's Info.plist says 11.0, but the binaries
           # inside need 13.4 and the casks say 14. That
@@ -247,9 +381,6 @@ jobs:
           .github/scripts/check-macos-floor.sh "$TAP" fastag fastag-cli
 
       - name: Install the command-line tool and run it
-        if: steps.release.outputs.proceed == 'true'
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
         run: |
           brew install --cask "$TAP/fastag-cli"
           command -v FASTag
@@ -274,9 +405,6 @@ jobs:
           head -3 smoke.species.tsv
 
       - name: Install the desktop app and check Gatekeeper accepts it
-        if: steps.release.outputs.proceed == 'true'
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
         run: |
           brew install --cask "$TAP/fastag"
           spctl -a -vv /Applications/FASTag.app 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
@@ -291,41 +419,59 @@ jobs:
             || { echo "::error::the installed app has no share/FASTag/taxonomy/tax_k7.ftz or tax_k7.taxdb"; exit 1; }
 
       - name: Uninstall both
-        if: steps.release.outputs.proceed == 'true'
         run: |
           brew uninstall --cask "$TAP/fastag" "$TAP/fastag-cli"
           if command -v FASTag; then echo "::error::FASTag still on PATH after uninstall"; exit 1; fi
           test ! -e /Applications/FASTag.app
 
-      - name: Commit and push (only if something changed)
-        if: steps.release.outputs.proceed == 'true'
+  # macos-check failed, timed out or was cancelled: one open issue per version
+  # ("cask check failed for X.Y.Z"), created once and commented on by every
+  # further failure of a dispatched run, mentioning the owner with the run link
+  # (a scheduled run finding the issue open adds nothing: no comment four times
+  # a day while a release stays broken). A job still waiting for a macOS
+  # runner is reported only when GitHub gives up on it (24 h).
+  report:
+    needs: [update, macos-check]
+    if: always() && (needs.macos-check.result == 'failure' || needs.macos-check.result == 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Look-up-then-create must not run twice at once (duplicate issues).
+    concurrency:
+      group: update-casks-report
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
         env:
-          TAG: ${{ steps.release.outputs.tag }}
-          VERSION: ${{ steps.release.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.update.outputs.version }}
+          SHA: ${{ needs.update.outputs.sha }}
+          PUSHED: ${{ needs.update.outputs.pushed }}
+          RESULT: ${{ needs.macos-check.result }}
+          EVENT: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
-          git add Casks
-          if git diff --cached --quiet; then
-            echo "casks already describe $TAG; nothing to commit"
-            exit 0
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || VERSION=unknown
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || SHA=unknown
+          title="cask check failed for $VERSION"
+          if [ "$PUSHED" = true ]; then what="commit $SHA (pushed by this run)"; else what="main at $SHA (this run changed nothing)"; fi
+          body=$(printf '%s\n' \
+            "@okohlbacher the macOS check of the casks (audit, style, macOS floors, install smoke of fastag and fastag-cli) for $VERSION ended **$RESULT**." \
+            "" \
+            "- run ($EVENT): $RUN_URL" \
+            "- checked: $what" \
+            "" \
+            "The tap update itself is not held back by this job: the casks on main already name $VERSION. Re-run the failed job, or fix the casks by pull request (tests.yml runs the same checks).")
+          open=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
+                   --jq '.[] | select(.pull_request == null) | "\(.number) \(.title)"')
+          n=$(awk -v t="$title" '{ num = $1; $1 = ""; if (substr($0, 2) == t) { print num; exit } }' <<<"$open")
+          if [ -n "$n" ] && [ "$EVENT" = schedule ]; then
+            echo "#$n is open already; a scheduled run does not comment again"
+          elif [ -n "$n" ]; then
+            gh issue comment "$n" --body "$body"
+            echo "commented on #$n"
+          else
+            gh issue create --title "$title" --body "$body"
           fi
-          # The assets we hashed must still be the assets on the release.
-          gh api "repos/$UPSTREAM/releases/tags/$TAG" \
-            | jq -r --arg names "$ASSETS" '
-                ($names | split(" ")) as $want
-                | .assets[] | select(.name as $n | $want | index($n))
-                | "\(.name) \(.id) \(.size) \(.updated_at) \(.state)"' \
-            | sort > "$RUNNER_TEMP/assets.after"
-          if ! diff "$RUNNER_TEMP/assets.before" "$RUNNER_TEMP/assets.after"; then
-            echo "::error::the release's assets changed while this run was testing them; re-run"; exit 1
-          fi
-          # Everything above was tested on $base; publish only onto that.
-          git fetch origin main
-          if [ "$(git rev-parse origin/main)" != "$base" ]; then
-            echo "::error::main moved during this run (tested $base, now $(git rev-parse origin/main)); re-run"; exit 1
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "fastag, fastag-cli: update to $VERSION" \
-                     -m "Source: https://github.com/$UPSTREAM/releases/tag/$TAG"
-          git push origin HEAD:main
-          git --no-pager log --oneline -1
