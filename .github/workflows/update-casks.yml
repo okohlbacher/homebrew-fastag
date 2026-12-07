@@ -250,13 +250,21 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           # Nothing outside Casks/*.rb, and in each changed cask exactly the
-          # version line and the sha256 line, replaced one for one.
-          other=$(git status --porcelain | grep -v '^ M Casks/[a-z-]*\.rb$' || true)
+          # version line and the sha256 line, replaced one for one (or the
+          # version line alone, should a release ship byte-identical images).
+          # Each git call on its own line, so a failing git fails the step
+          # instead of looking like an empty diff.
+          st=$(git status --porcelain)
+          other=$(grep -v '^ M Casks/[a-z-]*\.rb$' <<<"$st" || true)
           [ -z "$other" ] || { echo "::error::unexpected changes:"; echo "$other"; exit 1; }
+          numstat=$(git diff --numstat)
           while read -r add del file; do
-            [ "$add $del" = "2 2" ] || { echo "::error::$file: $add lines added, $del removed; expected 2 and 2"; exit 1; }
-          done < <(git diff --numstat)
-          bad=$(git diff -U0 | grep '^[-+]' | grep -v '^\(---\|+++\) ' \
+            [ -n "$add" ] || continue
+            case "$add $del" in "2 2"|"1 1") ;; *)
+              echo "::error::$file: $add lines added, $del removed; expected 2 and 2"; exit 1 ;; esac
+          done <<<"$numstat"
+          patch=$(git diff -U0)
+          bad=$(grep '^[-+]' <<<"$patch" | grep -v '^\(---\|+++\) ' \
                 | grep -Ev '^[-+]  (version "[0-9]+\.[0-9]+\.[0-9]+"|sha256 "[0-9a-f]{64}")$' || true)
           [ -z "$bad" ] || { echo "::error::lines other than version/sha256 changed:"; echo "$bad"; exit 1; }
           for f in $(git diff --name-only); do
@@ -313,9 +321,12 @@ jobs:
           git add Casks
           git commit -m "fastag, fastag-cli: update to $VERSION" \
                      -m "Source: https://github.com/$UPSTREAM/releases/tag/$TAG"
-          git push origin HEAD:main
           git --no-pager log --oneline -1
-          { echo "sha=$(git rev-parse HEAD)"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse HEAD)
+          # The push last: nothing that can fail comes after it, so a run whose
+          # push GitHub accepted does not end red with macos-check skipped.
+          git push origin HEAD:main
+          { echo "sha=$sha"; echo "pushed=true"; } >> "$GITHUB_OUTPUT"
 
   # The checks the casks used to pass BEFORE the commit, now right after it.
   # Not a gate for the tap (the commit is on main already): a failure here is
@@ -415,13 +426,19 @@ jobs:
 
   # macos-check failed, timed out or was cancelled: one open issue per version
   # ("cask check failed for X.Y.Z"), created once and commented on by every
-  # further failure, mentioning the owner with the run link. A job still waiting
-  # for a macOS runner is reported only when GitHub gives up on it (24 h).
+  # further failure of a dispatched run, mentioning the owner with the run link
+  # (a scheduled run finding the issue open adds nothing: no comment four times
+  # a day while a release stays broken). A job still waiting for a macOS
+  # runner is reported only when GitHub gives up on it (24 h).
   report:
     needs: [update, macos-check]
     if: always() && (needs.macos-check.result == 'failure' || needs.macos-check.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Look-up-then-create must not run twice at once (duplicate issues).
+    concurrency:
+      group: update-casks-report
+      cancel-in-progress: false
     permissions:
       issues: write
     steps:
@@ -447,9 +464,12 @@ jobs:
             "- checked: $what" \
             "" \
             "The tap update itself is not held back by this job: the casks on main already name $VERSION. Re-run the failed job, or fix the casks by pull request (tests.yml runs the same checks).")
-          n=$(gh api "repos/$GH_REPO/issues?state=open&per_page=100" \
-                | jq -r --arg t "$title" '[.[] | select(.pull_request == null and .title == $t)][0].number // empty')
-          if [ -n "$n" ]; then
+          open=$(gh api --paginate "repos/$GH_REPO/issues?state=open&per_page=100" \
+                   --jq '.[] | select(.pull_request == null) | "\(.number) \(.title)"')
+          n=$(awk -v t="$title" '{ num = $1; $1 = ""; if (substr($0, 2) == t) { print num; exit } }' <<<"$open")
+          if [ -n "$n" ] && [ "$EVENT" = schedule ]; then
+            echo "#$n is open already; a scheduled run does not comment again"
+          elif [ -n "$n" ]; then
             gh issue comment "$n" --body "$body"
             echo "commented on #$n"
           else
