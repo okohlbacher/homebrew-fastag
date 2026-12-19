@@ -1,6 +1,6 @@
 cask "fastag-cli" do
-  version "1.25.0"
-  sha256 "c685017922495d0a58ec26832d87fb3b4a76b43295f20bb4ad00026a569b6070"
+  version "1.26.0"
+  sha256 "68302c0a97da005cea81e0cda7515c9c3ce009ebf97c6ec24584caae7830d1ab"
 
   url "https://github.com/okohlbacher/FASTag/releases/download/v#{version}/FASTag-#{version}-macos-arm64.dmg"
   name "FASTag command-line tool"
